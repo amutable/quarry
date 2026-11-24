@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -31,8 +32,8 @@ import (
 
 var fixedRefTime = time.Date(2026, 5, 24, 12, 0, 0, 0, time.UTC)
 
-// Mirrors the production format string in transfer.go's Init.
-var fixedNewDirSubpath = fmt.Sprintf("update-%s.%d", fixedRefTime.Format(time.DateOnly), fixedRefTime.UnixMilli())
+// Mirrors the production pattern in transfer.go's Init, minus the random suffix.
+var fixedNewDirPrefix = fmt.Sprintf("update-%s.%d.", fixedRefTime.Format(time.DateOnly), fixedRefTime.UnixMilli())
 
 const priorSubpath = "update-prior"
 
@@ -175,11 +176,11 @@ func TestInit_FreshStore(t *testing.T) {
 
 	require.NotNil(t, ext.storeDir)
 	require.NotNil(t, ext.newDir)
-	assert.Equal(t, fixedNewDirSubpath, ext.newDirSubpath)
+	assert.True(t, strings.HasPrefix(ext.newDirSubpath, fixedNewDirPrefix), ext.newDirSubpath)
 	assert.Empty(t, ext.oldDirSubpath)
 	assert.False(t, ext.modifiedEtc)
 
-	info, err := os.Stat(filepath.Join(env.storeDir, fixedNewDirSubpath)) //nolint:forbidigo // test code
+	info, err := os.Stat(filepath.Join(env.storeDir, ext.newDirSubpath)) //nolint:forbidigo // test code
 	require.NoError(t, err)
 	assert.True(t, info.IsDir())
 
@@ -205,7 +206,7 @@ func TestInit_WithExistingLive(t *testing.T) {
 	t.Cleanup(func() { _ = ext.Close() })
 
 	assert.Equal(t, priorSubpath, ext.oldDirSubpath)
-	assert.Equal(t, fixedNewDirSubpath, ext.newDirSubpath)
+	assert.True(t, strings.HasPrefix(ext.newDirSubpath, fixedNewDirPrefix), ext.newDirSubpath)
 
 	target, err := os.Readlink(filepath.Join(env.storeDir, lastLink)) //nolint:forbidigo // test code
 	require.NoError(t, err)
@@ -213,6 +214,33 @@ func TestInit_WithExistingLive(t *testing.T) {
 
 	_, err = os.Lstat(filepath.Join(env.storeDir, liveLink)) //nolint:forbidigo // test code
 	assert.ErrorIs(t, err, fs.ErrNotExist)
+}
+
+// One run of quarry-sysupdate can make several passes, and they all have the
+// same reference time. A later pass must not reuse the directory of an
+// earlier one: that directory is live, and it is what Abort restores.
+func TestInit_LaterPassGetsItsOwnDir(t *testing.T) {
+	env, ctx := setupTestEnv(t)
+
+	subpaths := make([]string, 0, 3)
+	for range 3 {
+		ext := &TransferFileExtension{}
+		_, err := ext.Init(ctx)
+		require.NoError(t, err)
+		require.NoError(t, ext.BeforeUpdate(ctx))
+		subpaths = append(subpaths, ext.newDirSubpath)
+		require.NoError(t, ext.Close())
+	}
+
+	assert.Len(t, slices.Compact(slices.Sorted(slices.Values(subpaths))), 3,
+		"every pass needs a directory of its own, got %v", subpaths)
+
+	target, err := os.Readlink(filepath.Join(env.storeDir, liveLink)) //nolint:forbidigo // test code
+	require.NoError(t, err)
+	assert.Equal(t, subpaths[2], target)
+	target, err = os.Readlink(filepath.Join(env.storeDir, lastLink)) //nolint:forbidigo // test code
+	require.NoError(t, err)
+	assert.Equal(t, subpaths[1], target)
 }
 
 func TestInit_LiveIsNotSymlink(t *testing.T) {
@@ -232,12 +260,12 @@ func TestUnlinkTransfers_RemovesQuarryLinks(t *testing.T) {
 	env, ctx := setupTestEnv(t)
 	ext := initExt(ctx, t)
 
-	target := filepath.Join(env.storeDir, fixedNewDirSubpath, "sysupdate.d", "quarry.transfer") //nolint:forbidigo // test code
-	require.NoError(t, os.MkdirAll(filepath.Dir(target), 0o755))                                //nolint:forbidigo // test code
-	require.NoError(t, os.WriteFile(target, []byte("dummy"), 0o644))                            //nolint:forbidigo // test code
-	require.NoError(t, os.MkdirAll(filepath.Join(env.etcPath, "sysupdate.d"), 0o755))           //nolint:forbidigo // test code
-	link := filepath.Join(env.etcPath, "sysupdate.d", "quarry.transfer")                        //nolint:forbidigo // test code
-	require.NoError(t, os.Symlink(target, link))                                                //nolint:forbidigo // test code
+	target := filepath.Join(env.storeDir, ext.newDirSubpath, "sysupdate.d", "quarry.transfer") //nolint:forbidigo // test code
+	require.NoError(t, os.MkdirAll(filepath.Dir(target), 0o755))                               //nolint:forbidigo // test code
+	require.NoError(t, os.WriteFile(target, []byte("dummy"), 0o644))                           //nolint:forbidigo // test code
+	require.NoError(t, os.MkdirAll(filepath.Join(env.etcPath, "sysupdate.d"), 0o755))          //nolint:forbidigo // test code
+	link := filepath.Join(env.etcPath, "sysupdate.d", "quarry.transfer")                       //nolint:forbidigo // test code
+	require.NoError(t, os.Symlink(target, link))                                               //nolint:forbidigo // test code
 
 	require.NoError(t, ext.unlinkTransfers())
 
@@ -251,7 +279,7 @@ func TestUnlinkTransfers_RemovesQuarryComponentDir(t *testing.T) {
 	env, ctx := setupTestEnv(t)
 	ext := initExt(ctx, t)
 
-	target := filepath.Join(env.storeDir, fixedNewDirSubpath, "sysupdate.comp.d")         //nolint:forbidigo // test code
+	target := filepath.Join(env.storeDir, ext.newDirSubpath, "sysupdate.comp.d")          //nolint:forbidigo // test code
 	require.NoError(t, os.MkdirAll(target, 0o755))                                        //nolint:forbidigo // test code
 	require.NoError(t, os.WriteFile(filepath.Join(target, "x.conf"), []byte("x"), 0o644)) //nolint:forbidigo // test code
 	link := filepath.Join(env.etcPath, "sysupdate.comp.d")                                //nolint:forbidigo // test code
@@ -269,11 +297,11 @@ func TestUnlinkTransfers_RemovesQuarryComponentFile(t *testing.T) {
 	env, ctx := setupTestEnv(t)
 	ext := initExt(ctx, t)
 
-	target := filepath.Join(env.storeDir, fixedNewDirSubpath, "sysupdate.comp.component") //nolint:forbidigo // test code
-	require.NoError(t, os.MkdirAll(filepath.Dir(target), 0o755))                          //nolint:forbidigo // test code
-	require.NoError(t, os.WriteFile(target, []byte("dummy"), 0o644))                      //nolint:forbidigo // test code
-	link := filepath.Join(env.etcPath, "sysupdate.comp.component")                        //nolint:forbidigo // test code
-	require.NoError(t, os.Symlink(target, link))                                          //nolint:forbidigo // test code
+	target := filepath.Join(env.storeDir, ext.newDirSubpath, "sysupdate.comp.component") //nolint:forbidigo // test code
+	require.NoError(t, os.MkdirAll(filepath.Dir(target), 0o755))                         //nolint:forbidigo // test code
+	require.NoError(t, os.WriteFile(target, []byte("dummy"), 0o644))                     //nolint:forbidigo // test code
+	link := filepath.Join(env.etcPath, "sysupdate.comp.component")                       //nolint:forbidigo // test code
+	require.NoError(t, os.Symlink(target, link))                                         //nolint:forbidigo // test code
 
 	require.NoError(t, ext.unlinkTransfers())
 
@@ -286,11 +314,11 @@ func TestUnlinkTransfers_RemovesQuarryComponentDropInDir(t *testing.T) {
 	env, ctx := setupTestEnv(t)
 	ext := initExt(ctx, t)
 
-	target := filepath.Join(env.storeDir, fixedNewDirSubpath, "sysupdate.comp.component.d") //nolint:forbidigo // test code
-	require.NoError(t, os.MkdirAll(target, 0o755))                                          //nolint:forbidigo // test code
-	require.NoError(t, os.WriteFile(filepath.Join(target, "x.conf"), []byte("x"), 0o644))   //nolint:forbidigo // test code
-	link := filepath.Join(env.etcPath, "sysupdate.comp.component.d")                        //nolint:forbidigo // test code
-	require.NoError(t, os.Symlink(target, link))                                            //nolint:forbidigo // test code
+	target := filepath.Join(env.storeDir, ext.newDirSubpath, "sysupdate.comp.component.d") //nolint:forbidigo // test code
+	require.NoError(t, os.MkdirAll(target, 0o755))                                         //nolint:forbidigo // test code
+	require.NoError(t, os.WriteFile(filepath.Join(target, "x.conf"), []byte("x"), 0o644))  //nolint:forbidigo // test code
+	link := filepath.Join(env.etcPath, "sysupdate.comp.component.d")                       //nolint:forbidigo // test code
+	require.NoError(t, os.Symlink(target, link))                                           //nolint:forbidigo // test code
 
 	require.NoError(t, ext.unlinkTransfers())
 
@@ -331,7 +359,7 @@ func TestLinkTransfers_BaseAndComponent(t *testing.T) {
 	env, ctx := setupTestEnv(t)
 	ext := initExt(ctx, t)
 
-	env.populateUpdateDir(t, fixedNewDirSubpath, map[string][]byte{
+	env.populateUpdateDir(t, ext.newDirSubpath, map[string][]byte{
 		"sysupdate.d/base.transfer":         []byte("base"),
 		"sysupdate.comp.d/component.conf":   []byte("component"),
 		"sysupdate.comp.component":          []byte("[Component]"),
@@ -339,12 +367,12 @@ func TestLinkTransfers_BaseAndComponent(t *testing.T) {
 	})
 
 	// This also fails if the component drop-in directory is linked twice.
-	require.NoError(t, ext.linkTransfers(fixedNewDirSubpath))
+	require.NoError(t, ext.linkTransfers(ext.newDirSubpath))
 
 	baseLink := filepath.Join(env.etcPath, "sysupdate.d", "base.transfer") //nolint:forbidigo // test code
 	target, err := os.Readlink(baseLink)
 	require.NoError(t, err)
-	assert.Equal(t, filepath.Join(env.storeDir, fixedNewDirSubpath, "sysupdate.d", "base.transfer"), target) //nolint:forbidigo // test code
+	assert.Equal(t, filepath.Join(env.storeDir, ext.newDirSubpath, "sysupdate.d", "base.transfer"), target) //nolint:forbidigo // test code
 	// Stat after Readlink: guards against a regression where base files
 	// landed at /etc/<filename> instead of /etc/sysupdate.d/<filename>.
 	_, err = os.Stat(baseLink)
@@ -354,14 +382,14 @@ func TestLinkTransfers_BaseAndComponent(t *testing.T) {
 	compLink := filepath.Join(env.etcPath, "sysupdate.comp.d") //nolint:forbidigo // test code
 	target, err = os.Readlink(compLink)
 	require.NoError(t, err)
-	assert.Equal(t, filepath.Join(env.storeDir, fixedNewDirSubpath, "sysupdate.comp.d"), target) //nolint:forbidigo // test code
+	assert.Equal(t, filepath.Join(env.storeDir, ext.newDirSubpath, "sysupdate.comp.d"), target) //nolint:forbidigo // test code
 
 	// Component definition files are linked directly into /etc, not inside
 	// the component directory.
 	defLink := filepath.Join(env.etcPath, "sysupdate.comp.component") //nolint:forbidigo // test code
 	target, err = os.Readlink(defLink)
 	require.NoError(t, err)
-	assert.Equal(t, filepath.Join(env.storeDir, fixedNewDirSubpath, "sysupdate.comp.component"), target) //nolint:forbidigo // test code
+	assert.Equal(t, filepath.Join(env.storeDir, ext.newDirSubpath, "sysupdate.comp.component"), target) //nolint:forbidigo // test code
 	info, err := os.Stat(defLink)
 	require.NoError(t, err)
 	assert.True(t, info.Mode().IsRegular())
@@ -370,21 +398,21 @@ func TestLinkTransfers_BaseAndComponent(t *testing.T) {
 	dropInLink := filepath.Join(env.etcPath, "sysupdate.comp.component.d") //nolint:forbidigo // test code
 	target, err = os.Readlink(dropInLink)
 	require.NoError(t, err)
-	assert.Equal(t, filepath.Join(env.storeDir, fixedNewDirSubpath, "sysupdate.comp.component.d"), target) //nolint:forbidigo // test code
+	assert.Equal(t, filepath.Join(env.storeDir, ext.newDirSubpath, "sysupdate.comp.component.d"), target) //nolint:forbidigo // test code
 }
 
 func TestLinkTransfers_CreatesSysupdateDirIfMissing(t *testing.T) {
 	env, ctx := setupTestEnv(t)
 	ext := initExt(ctx, t)
 
-	env.populateUpdateDir(t, fixedNewDirSubpath, map[string][]byte{
+	env.populateUpdateDir(t, ext.newDirSubpath, map[string][]byte{
 		"sysupdate.d/foo.transfer": []byte("foo"),
 	})
 
 	_, err := os.Stat(filepath.Join(env.etcPath, "sysupdate.d")) //nolint:forbidigo // test code
 	require.ErrorIs(t, err, fs.ErrNotExist)
 
-	require.NoError(t, ext.linkTransfers(fixedNewDirSubpath))
+	require.NoError(t, ext.linkTransfers(ext.newDirSubpath))
 
 	info, err := os.Stat(filepath.Join(env.etcPath, "sysupdate.d")) //nolint:forbidigo // test code
 	require.NoError(t, err)
@@ -395,13 +423,13 @@ func TestLinkTransfers_FailsOnConflictingNonQuarryFile(t *testing.T) {
 	env, ctx := setupTestEnv(t)
 	ext := initExt(ctx, t)
 
-	env.populateUpdateDir(t, fixedNewDirSubpath, map[string][]byte{
+	env.populateUpdateDir(t, ext.newDirSubpath, map[string][]byte{
 		"sysupdate.d/foo.transfer": []byte("new"),
 	})
 	require.NoError(t, os.MkdirAll(filepath.Join(env.etcPath, "sysupdate.d"), 0o755))                                      //nolint:forbidigo // test code
 	require.NoError(t, os.WriteFile(filepath.Join(env.etcPath, "sysupdate.d", "foo.transfer"), []byte("sysadmin"), 0o644)) //nolint:forbidigo // test code
 
-	err := ext.linkTransfers(fixedNewDirSubpath)
+	err := ext.linkTransfers(ext.newDirSubpath)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, fs.ErrExist)
 }
@@ -410,7 +438,7 @@ func TestBeforeUpdate_HappyPath(t *testing.T) {
 	env, ctx := setupTestEnv(t)
 	ext := initExt(ctx, t)
 
-	env.populateUpdateDir(t, fixedNewDirSubpath, map[string][]byte{
+	env.populateUpdateDir(t, ext.newDirSubpath, map[string][]byte{
 		"sysupdate.d/foo.transfer": []byte("transfer"),
 	})
 
@@ -420,12 +448,12 @@ func TestBeforeUpdate_HappyPath(t *testing.T) {
 
 	liveTarget, err := os.Readlink(filepath.Join(env.storeDir, liveLink)) //nolint:forbidigo // test code
 	require.NoError(t, err)
-	assert.Equal(t, fixedNewDirSubpath, liveTarget)
+	assert.Equal(t, ext.newDirSubpath, liveTarget)
 
 	foo := filepath.Join(env.etcPath, "sysupdate.d", "foo.transfer") //nolint:forbidigo // test code
 	target, err := os.Readlink(foo)
 	require.NoError(t, err)
-	assert.Equal(t, filepath.Join(env.storeDir, fixedNewDirSubpath, "sysupdate.d", "foo.transfer"), target) //nolint:forbidigo // test code
+	assert.Equal(t, filepath.Join(env.storeDir, ext.newDirSubpath, "sysupdate.d", "foo.transfer"), target) //nolint:forbidigo // test code
 }
 
 // Exercises the inner-unlink recovery path when linkTransfers fails partway:
@@ -437,7 +465,7 @@ func TestBeforeUpdate_LinkPartialFailureCleansUp(t *testing.T) {
 
 	// filepath.Glob is sorted: "alpha" links first, then "conflict" collides
 	// with the pre-planted non-Quarry file.
-	env.populateUpdateDir(t, fixedNewDirSubpath, map[string][]byte{
+	env.populateUpdateDir(t, ext.newDirSubpath, map[string][]byte{
 		"sysupdate.d/alpha.transfer":    []byte("alpha"),
 		"sysupdate.d/conflict.transfer": []byte("new"),
 	})
@@ -458,7 +486,7 @@ func TestBeforeUpdate_LinkPartialFailureCleansUp(t *testing.T) {
 
 	liveTarget, err := os.Readlink(filepath.Join(env.storeDir, liveLink)) //nolint:forbidigo // test code
 	require.NoError(t, err)
-	assert.Equal(t, fixedNewDirSubpath, liveTarget)
+	assert.Equal(t, ext.newDirSubpath, liveTarget)
 }
 
 func TestBeforeUpdate_ReplacesOldQuarryLinks(t *testing.T) {
@@ -476,7 +504,7 @@ func TestBeforeUpdate_ReplacesOldQuarryLinks(t *testing.T) {
 	))
 
 	ext := initExt(ctx, t)
-	env.populateUpdateDir(t, fixedNewDirSubpath, map[string][]byte{
+	env.populateUpdateDir(t, ext.newDirSubpath, map[string][]byte{
 		"sysupdate.d/new.transfer": []byte("new"),
 	})
 
@@ -485,7 +513,7 @@ func TestBeforeUpdate_ReplacesOldQuarryLinks(t *testing.T) {
 	// `live` flipped to the new dir, `last` retained so Abort can roll back.
 	liveTarget, err := os.Readlink(filepath.Join(env.storeDir, liveLink)) //nolint:forbidigo // test code
 	require.NoError(t, err)
-	assert.Equal(t, fixedNewDirSubpath, liveTarget)
+	assert.Equal(t, ext.newDirSubpath, liveTarget)
 	lastTarget, err := os.Readlink(filepath.Join(env.storeDir, lastLink)) //nolint:forbidigo // test code
 	require.NoError(t, err)
 	assert.Equal(t, priorSubpath, lastTarget)
@@ -494,16 +522,17 @@ func TestBeforeUpdate_ReplacesOldQuarryLinks(t *testing.T) {
 	require.ErrorIs(t, err, fs.ErrNotExist)
 	target, err := os.Readlink(filepath.Join(env.etcPath, "sysupdate.d", "new.transfer")) //nolint:forbidigo // test code
 	require.NoError(t, err)
-	assert.Equal(t, filepath.Join(env.storeDir, fixedNewDirSubpath, "sysupdate.d", "new.transfer"), target) //nolint:forbidigo // test code
+	assert.Equal(t, filepath.Join(env.storeDir, ext.newDirSubpath, "sysupdate.d", "new.transfer"), target) //nolint:forbidigo // test code
 }
 
 func TestAbort_FreshState(t *testing.T) {
 	env, ctx := setupTestEnv(t)
 	ext := initExt(ctx, t)
+	newDirSubpath := ext.newDirSubpath
 
 	require.NoError(t, ext.Abort(ctx, errors.New("test")))
 
-	_, err := os.Stat(filepath.Join(env.storeDir, fixedNewDirSubpath)) //nolint:forbidigo // test code
+	_, err := os.Stat(filepath.Join(env.storeDir, newDirSubpath)) //nolint:forbidigo // test code
 	require.ErrorIs(t, err, fs.ErrNotExist)
 
 	_, err = os.Lstat(filepath.Join(env.storeDir, liveLink)) //nolint:forbidigo // test code
@@ -523,20 +552,21 @@ func TestAbort_FirstUpdateRemovesLive(t *testing.T) {
 	env, ctx := setupTestEnv(t)
 	ext := initExt(ctx, t)
 
-	env.populateUpdateDir(t, fixedNewDirSubpath, map[string][]byte{
+	env.populateUpdateDir(t, ext.newDirSubpath, map[string][]byte{
 		"sysupdate.d/foo.transfer": []byte("foo"),
 	})
 	require.NoError(t, ext.BeforeUpdate(ctx))
 	_, err := os.Lstat(filepath.Join(env.storeDir, liveLink)) //nolint:forbidigo // test code
 	require.NoError(t, err)
 
+	newDirSubpath := ext.newDirSubpath
 	require.NoError(t, ext.Abort(ctx, errors.New("test")))
 
 	_, err = os.Lstat(filepath.Join(env.storeDir, liveLink)) //nolint:forbidigo // test code
 	require.ErrorIs(t, err, fs.ErrNotExist)
 	_, err = os.Lstat(filepath.Join(env.storeDir, lastLink)) //nolint:forbidigo // test code
 	require.ErrorIs(t, err, fs.ErrNotExist)
-	_, err = os.Stat(filepath.Join(env.storeDir, fixedNewDirSubpath)) //nolint:forbidigo // test code
+	_, err = os.Stat(filepath.Join(env.storeDir, newDirSubpath)) //nolint:forbidigo // test code
 	require.ErrorIs(t, err, fs.ErrNotExist)
 	_, err = os.Lstat(filepath.Join(env.etcPath, "sysupdate.d", "foo.transfer")) //nolint:forbidigo // test code
 	assert.ErrorIs(t, err, fs.ErrNotExist)
@@ -551,11 +581,12 @@ func TestAbort_AfterBeforeUpdate_RestoresPriorState(t *testing.T) {
 	env.makeLive(t)
 
 	ext := initExt(ctx, t)
-	env.populateUpdateDir(t, fixedNewDirSubpath, map[string][]byte{
+	env.populateUpdateDir(t, ext.newDirSubpath, map[string][]byte{
 		"sysupdate.d/new.transfer": []byte("new"),
 	})
 	require.NoError(t, ext.BeforeUpdate(ctx))
 
+	newDirSubpath := ext.newDirSubpath
 	require.NoError(t, ext.Abort(ctx, errors.New("test")))
 
 	target, err := os.Readlink(filepath.Join(env.storeDir, liveLink)) //nolint:forbidigo // test code
@@ -572,7 +603,7 @@ func TestAbort_AfterBeforeUpdate_RestoresPriorState(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, filepath.Join(env.storeDir, priorSubpath, "sysupdate.d", "prior.transfer"), priorTarget) //nolint:forbidigo // test code
 
-	_, err = os.Stat(filepath.Join(env.storeDir, fixedNewDirSubpath)) //nolint:forbidigo // test code
+	_, err = os.Stat(filepath.Join(env.storeDir, newDirSubpath)) //nolint:forbidigo // test code
 	assert.ErrorIs(t, err, fs.ErrNotExist)
 }
 
@@ -591,9 +622,13 @@ func TestAbort_RecoversAfterInitFailure(t *testing.T) {
 	env.populateUpdateDir(t, priorSubpath, nil)
 	env.makeLive(t)
 
-	// Planting a regular file at newDirSubpath makes Init's MkdirAll fail
-	// after the live->last rename has already succeeded.
-	require.NoError(t, os.WriteFile(filepath.Join(env.storeDir, fixedNewDirSubpath), nil, 0o644)) //nolint:forbidigo // test code
+	// Fail the new update dir creation after the live->last rename has
+	// already succeeded.
+	origMkdirTemp := mkdirTempInRoot
+	mkdirTempInRoot = func(*pathrs.Root, string, string) (*os.File, error) {
+		return nil, errors.New("injected mkdir failure")
+	}
+	t.Cleanup(func() { mkdirTempInRoot = origMkdirTemp })
 
 	ext := &TransferFileExtension{}
 	_, err := ext.Init(ctx)
@@ -612,10 +647,6 @@ func TestAbort_RecoversAfterInitFailure(t *testing.T) {
 	assert.Equal(t, priorSubpath, liveTarget)
 
 	_, err = os.Lstat(filepath.Join(env.storeDir, lastLink)) //nolint:forbidigo // test code
-	require.ErrorIs(t, err, fs.ErrNotExist)
-
-	// The blocking file is also gone -- RemoveAll(newDirSubpath) cleared it.
-	_, err = os.Lstat(filepath.Join(env.storeDir, fixedNewDirSubpath)) //nolint:forbidigo // test code
 	assert.ErrorIs(t, err, fs.ErrNotExist)
 }
 
@@ -663,7 +694,7 @@ MatchPattern=foo_@v
 	require.NoError(t, err)
 	assert.True(t, applied)
 
-	out, err := os.ReadFile(filepath.Join(env.storeDir, fixedNewDirSubpath, "sysupdate.d", "foo.transfer")) //nolint:forbidigo // test code
+	out, err := os.ReadFile(filepath.Join(env.storeDir, ext.newDirSubpath, "sysupdate.d", "foo.transfer")) //nolint:forbidigo // test code
 	require.NoError(t, err)
 
 	cfg, err := ini.Load(out)
@@ -697,7 +728,7 @@ func TestApplyTarget_NestedPath(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, applied)
 
-	info2, err := os.Stat(filepath.Join(env.storeDir, fixedNewDirSubpath, "sysupdate.d", "foo.transfer.d", "x.conf")) //nolint:forbidigo // test code
+	info2, err := os.Stat(filepath.Join(env.storeDir, ext.newDirSubpath, "sysupdate.d", "foo.transfer.d", "x.conf")) //nolint:forbidigo // test code
 	require.NoError(t, err)
 	assert.True(t, info2.Mode().IsRegular())
 }
@@ -745,11 +776,11 @@ func TestApplyTarget_PatchesOnlyTransfers(t *testing.T) {
 		assert.True(t, applied, target.Path)
 	}
 
-	out, err := os.ReadFile(filepath.Join(env.storeDir, fixedNewDirSubpath, "sysupdate.k8s.component")) //nolint:forbidigo // test code
+	out, err := os.ReadFile(filepath.Join(env.storeDir, ext.newDirSubpath, "sysupdate.k8s.component")) //nolint:forbidigo // test code
 	require.NoError(t, err)
 	assert.Equal(t, componentBody, string(out), "component file is not patched")
 
-	out, err = os.ReadFile(filepath.Join(env.storeDir, fixedNewDirSubpath, "sysupdate.k8s.d", "foo.transfer.d", "x.conf")) //nolint:forbidigo // test code
+	out, err = os.ReadFile(filepath.Join(env.storeDir, ext.newDirSubpath, "sysupdate.k8s.d", "foo.transfer.d", "x.conf")) //nolint:forbidigo // test code
 	require.NoError(t, err)
 	cfg, err := ini.Load(out)
 	require.NoError(t, err)
