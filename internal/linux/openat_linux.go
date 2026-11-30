@@ -29,3 +29,25 @@ func Openat(dirFile *os.File, path string, flags int, mode ...uint32) (*os.File,
 		return os.NewFile(uintptr(fd), fileName), err
 	})
 }
+
+// Mkdirat is a slightly more ergonomic wrapper around [unix.Mkdirat].
+func Mkdirat(dirFile *os.File, path string, mode uint32) error {
+	return fdutils.WithFileFd(dirFile, func(dirFd uintptr) error {
+		err := unix.Mkdirat(int(dirFd), path, mode) //nolint:forbidigo // caller guarantees that the path is safe to create
+		if err != nil {
+			err = &os.PathError{Op: "mkdirat", Path: dirFile.Name() + "/" + path, Err: err}
+		}
+		return err
+	})
+}
+
+// Unlinkat is a slightly more ergonomic wrapper around [unix.Unlinkat].
+func Unlinkat(dirFile *os.File, path string, flags int) error {
+	return fdutils.WithFileFd(dirFile, func(dirFd uintptr) error {
+		err := unix.Unlinkat(int(dirFd), path, flags) //nolint:forbidigo // caller guarantees that the path is safe to remove
+		if err != nil {
+			err = &os.PathError{Op: "unlinkat", Path: dirFile.Name() + "/" + path, Err: err}
+		}
+		return err
+	})
+}

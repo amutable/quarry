@@ -53,6 +53,8 @@ var (
 	// using CurrentSymlink.
 	// FIXME: This is only needed for the systemd bug workaround in Init.
 	extensionInstallDir = transferInstallDir + "/extensions"
+	// mkdirTempInRoot is overridden in tests to inject Init failures.
+	mkdirTempInRoot = pathrsext.MkdirTempInRoot
 )
 
 // transferInstallPatterns are a set of globs that will match the symlink names
@@ -196,17 +198,25 @@ func (ext *TransferFileExtension) Init(ctx context.Context) (_ context.Context, 
 		}
 	}
 
-	// Create a new time-based directory path.
+	// The reference time is the same for every update pass of a run, so the
+	// directory needs a random suffix to not collide with earlier passes.
 	refTime, _ := ctxext.RefTime(ctx)
-	ext.newDirSubpath = fmt.Sprintf("update-%s.%d", refTime.Format(time.DateOnly), refTime.UnixMilli())
-
-	newDirHandle, err := ext.storeDir.MkdirAll(ext.newDirSubpath, 0o755)
+	pattern := fmt.Sprintf("update-%s.%d.*", refTime.Format(time.DateOnly), refTime.UnixMilli())
+	newDirFile, err := mkdirTempInRoot(ext.storeDir, ".", pattern)
 	if err != nil {
 		return nil, fmt.Errorf("create new update subdir: %w", err)
 	}
-	defer funchelpers.VerifyClose(&Err, newDirHandle)
+	defer funchelpers.VerifyClose(&Err, newDirFile)
 
-	ext.newDir, err = pathrs.RootFromFile(newDirHandle.IntoFile())
+	storeDirPrefix := ext.storeDir.IntoFile().Name() + "/"
+	newDirSubpath, ok := strings.CutPrefix(newDirFile.Name(), storeDirPrefix)
+	if !ok {
+		// Should never happen!
+		return nil, fmt.Errorf("new update subdir %q is missing store dir prefix %q", newDirFile.Name(), storeDirPrefix)
+	}
+	ext.newDirSubpath = newDirSubpath
+
+	ext.newDir, err = pathrs.RootFromFile(newDirFile)
 	if err != nil {
 		return nil, fmt.Errorf("convert update subdir to root: %w", err)
 	}
