@@ -7,10 +7,12 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 
 	"github.com/urfave/cli/v3"
 
+	"go.amutable.dev/quarry/cmd/internal/cliext"
 	"go.amutable.dev/quarry/internal/hostnamed"
 	"go.amutable.dev/quarry/internal/third_party/assert"
 	"go.amutable.dev/quarry/internal/tufclient"
@@ -121,15 +123,16 @@ var updateCommand = withExtensionDirFlag(withQuarryUserFlag(withQuarryProxyFlag(
 	Usage: "extended 'systemd-sysupdate update' wrapper",
 	Action: func(ctx context.Context, cmd *cli.Command) (Err error) {
 		// A refreshed confext may ship machine-tags.d(5) files, and features
-		// gated on those tags were evaluated against the old tags. Loop until
-		// the tags settle.
+		// gated on those tags were evaluated against the old tags. It may also
+		// ship quarry-client drop-ins that might define additional
+		// repositories. Loop until both settle.
 		//
 		// TODO: The real signal to stop looping is whether the set of
-		// installable features stopped changing (rather than the tags), but
-		// there isn't a really nice way for us to detect that so we use tags
-		// as a proxy. In future, sysupdate will handle the loop for us (and
-		// thus be responsible for this detection) so this can all be removed
-		// then.
+		// installable features stopped changing (rather than the combination
+		// of tags and repositories available), but there isn't a really nice
+		// way for us to detect that so we use tags as a proxy. In future,
+		// sysupdate will handle the loop for us (and thus be responsible for
+		// this detection) so this can all (possibly?) be removed then.
 		tags, err := hostnamed.CurrentTags(ctx, "")
 		if err != nil {
 			return fmt.Errorf("fetch machine tags before update: %w", err)
@@ -149,7 +152,20 @@ var updateCommand = withExtensionDirFlag(withQuarryUserFlag(withQuarryProxyFlag(
 			if err != nil {
 				return fmt.Errorf("fetch machine tags after refresh: %w", err)
 			}
-			if slices.Equal(tags, newTags) {
+			// The refresh may have changed our on-disk configuration, so
+			// reload it.
+			newCfg, err := cliext.LoadConfig(cmd)
+			if err != nil {
+				return fmt.Errorf("reload configuration after refresh: %w", err)
+			}
+			// TODO: Right now we look at the set of repositories to see if we
+			// should continue looping but arguably we should be tracking if
+			// the configuration changed at all -- repository names are not
+			// authoritative information and tracking them this way is less
+			// than ideal.
+			repos := slices.Sorted(maps.Keys(cliext.CtxConfig(ctx).Repos))
+			newRepos := slices.Sorted(maps.Keys(newCfg.Repos))
+			if slices.Equal(tags, newTags) && slices.Equal(repos, newRepos) {
 				return nil
 			}
 			if iteration >= maxUpdateIterations {
@@ -158,9 +174,10 @@ var updateCommand = withExtensionDirFlag(withQuarryUserFlag(withQuarryProxyFlag(
 					"reposBefore", repos, "reposAfter", newRepos)
 				return nil
 			}
-			slog.Info("Machine tags changed by refresh, running another update pass.",
-				"iteration", iteration, "before", tags, "after", newTags)
-			tags = newTags
+			slog.Info("Machine tags or repositories changed by refresh, running another update pass.",
+				"iteration", iteration, "before", tags, "after", newTags,
+				"reposBefore", repos, "reposAfter", newRepos)
+			tags, ctx = newTags, cliext.WithCtxConfig(ctx, newCfg)
 		}
 	},
 })))
