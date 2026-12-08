@@ -6,7 +6,7 @@ module go.amutable.dev/quarry
 go 1.26.4
 
 require (
-	cyphar.com/go-pathrs v0.2.6
+	cyphar.com/go-pathrs v0.2.7
 	github.com/BurntSushi/toml v1.6.0
 	github.com/coreos/go-systemd/v22 v22.7.0
 	github.com/go-jose/go-jose/v4 v4.1.9
